@@ -292,6 +292,7 @@ export function buildAppSetOrgOwnedInput(args: AppSetOrgOwnedArgs): Record<strin
 const DEFAULT_LOGIN = 'https://login.orkestia.dev'
 const DEFAULT_API = 'https://workflow-api.orkestia.dev'
 const DEFAULT_ISSUER = 'https://login.orkestia.dev'
+const RENEW_RETRY_MS = 30_000
 const K_VERIFIER = 'orkestia.pkce.verifier'
 const K_STATE = 'orkestia.pkce.state'
 const K_SESSION = 'orkestia.session'
@@ -396,8 +397,12 @@ export function createOrkestiaAuth(config: OrkestiaAuthConfig) {
     return claims
   }
 
+  // Bumped on every new session and sign-out, so an older renewal stops retrying.
+  let sessionEpoch = 0
+
   function setSession(token: string): OrkestiaSession {
     const claims = readClaims(token)
+    sessionEpoch++
     const session: OrkestiaSession = { token, claims, email: claims.email, endUserUuid: claims.end_user_uuid }
     store.setItem(K_SESSION, JSON.stringify(session))
     scheduleRenew(claims)
@@ -415,15 +420,30 @@ export function createOrkestiaAuth(config: OrkestiaAuthConfig) {
   function scheduleRenew(claims: OrkestiaClaims): void {
     clearRenewTimer()
     if (!autoRenew || typeof setTimeout === 'undefined' || !claims.exp) return
-    const delay = Math.max(0, claims.exp * 1000 - renewSkewMs - Date.now())
+    armRenew(claims.exp, Math.max(0, claims.exp * 1000 - renewSkewMs - Date.now()))
+  }
+
+  function armRenew(exp: number, delay: number): void {
+    clearRenewTimer()
+    const epoch = sessionEpoch
     renewTimer = setTimeout(() => {
-      // On failure onRequiresLogin has already fired and the session is cleared;
-      // swallow here so a rejected background renewal never becomes an unhandled
-      // rejection and — crucially — never reschedules (no silent-renewal loop).
-      renew().catch(() => {})
+      // Swallow so a rejected background renewal is never an unhandled rejection.
+      renew().catch(() => retryRenew(exp, epoch))
     }, delay)
     // A background refresh must not keep a Node process alive (SSR / tests).
     ;(renewTimer as unknown as { unref?: () => void }).unref?.()
+  }
+
+  /**
+   * After a background renewal that could not complete (network, timeout, server
+   * error): retry while the token is valid, then require sign-in.
+   */
+  function retryRenew(exp: number, epoch: number): void {
+    // Signed out or replaced meanwhile, including a renewal that needs sign-in.
+    if (epoch !== sessionEpoch || typeof document === 'undefined') return
+    const left = exp * 1000 - Date.now()
+    if (left <= 0) failRenew(new OrkestiaLoginRequiredError('session_expired'))
+    else armRenew(exp, Math.min(RENEW_RETRY_MS, left))
   }
 
   /** The current stored session (does not verify the signature — use verify() for that). */
@@ -433,7 +453,8 @@ export function createOrkestiaAuth(config: OrkestiaAuthConfig) {
     try {
       const s = JSON.parse(raw) as OrkestiaSession
       if (s.claims?.exp && s.claims.exp * 1000 < Date.now()) {
-        signOut()
+        // Keeps the renewal timer, so an expired session is still reported.
+        store.removeItem(K_SESSION)
         return null
       }
       return s
@@ -443,6 +464,7 @@ export function createOrkestiaAuth(config: OrkestiaAuthConfig) {
   }
 
   function signOut(): void {
+    sessionEpoch++
     clearRenewTimer()
     store.removeItem(K_SESSION)
   }
@@ -489,7 +511,9 @@ export function createOrkestiaAuth(config: OrkestiaAuthConfig) {
     try {
       outcome = await runHiddenAuthorize(`${loginUrl}/authorize?${q.toString()}`, state)
     } catch (err) {
-      throw failRenew(err instanceof OrkestiaLoginRequiredError ? err : new OrkestiaLoginRequiredError('timeout'))
+      // A timeout says nothing about the session (slow or no network): keep it.
+      if (err instanceof OrkestiaLoginRequiredError && err.reason !== 'timeout') throw failRenew(err)
+      throw err
     }
     if (outcome.error || !outcome.code) {
       throw failRenew(new OrkestiaLoginRequiredError(outcome.error || 'login_required'))
@@ -501,6 +525,7 @@ export function createOrkestiaAuth(config: OrkestiaAuthConfig) {
       body: JSON.stringify({ code: outcome.code, code_verifier: verifier }),
     })
     const data = (await res.json().catch(() => ({}))) as { token?: string; message?: string; error?: string }
+    if (res.status >= 500 || res.status === 429) throw new Error(`token renewal unavailable (${res.status})`)
     if (!res.ok || !data.token) {
       throw failRenew(new OrkestiaLoginRequiredError('token_exchange_failed', data.message || data.error))
     }

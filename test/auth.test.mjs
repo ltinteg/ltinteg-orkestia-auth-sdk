@@ -385,3 +385,33 @@ test("a token without the expected claims never becomes a session", async (t) =>
     assert.equal(storage.getItem(K_SESSION), null);
   }
 });
+
+test("a network failure or server error during renewal keeps the session", async (t) => {
+  const exp = Math.floor(Date.now() / 1000) + 3600;
+  const session = JSON.stringify({ token: makeToken({ exp }), claims: { exp } });
+  for (const fail of [async () => { throw new TypeError("fetch failed"); }, async () => new Response("{}", { status: 503 })]) {
+    t.mock.restoreAll();
+    t.mock.method(globalThis, "fetch", fail);
+    installIframeDom({ mode: "success" });
+    const storage = createStorage({ [K_SESSION]: session });
+    const required = [];
+    const auth = createOrkestiaAuth({ clientKey: "orkestia_client", redirectUri: "https://app.example/callback", autoRenew: false, storage, onRequiresLogin: (err) => required.push(err) });
+    await assert.rejects(auth.renew());
+    assert.equal(storage.getItem(K_SESSION), session);
+    assert.deepEqual(required, []);
+  }
+});
+
+test("background renewal that keeps failing requires sign-in only at expiry", async (t) => {
+  const exp = Date.now() / 1000 + 0.3;
+  const storage = createStorage({ [K_SESSION]: JSON.stringify({ token: "t", claims: { exp } }) });
+  installIframeDom({ mode: "stuck" });
+  const required = [];
+  createOrkestiaAuth({ clientKey: "orkestia_client", redirectUri: "https://app.example/callback", silentTimeoutMs: 20, storage, onRequiresLogin: (err) => required.push(err.reason) });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.deepEqual(required, []);
+  assert.notEqual(storage.getItem(K_SESSION), null);
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.deepEqual(required, ["session_expired"]);
+  assert.equal(storage.getItem(K_SESSION), null);
+});

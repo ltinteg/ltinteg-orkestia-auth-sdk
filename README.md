@@ -41,7 +41,7 @@ Boot the SDK on every page (including `/`). If the account portal opens your app
 | `signIn()` | Begin PKCE: redirect to the hosted login |
 | `handleCallback()` | Exchange the `?code` for a token; returns `OrkestiaSession \| null` |
 | `getSession()` | Current stored session (claims decoded; expiry checked) |
-| `renew()` | Silently refresh the access token (hidden `prompt=none`); throws `OrkestiaLoginRequiredError` if the session is gone |
+| `renew()` | Silently refresh the access token (hidden `prompt=none`); throws `OrkestiaLoginRequiredError` if the session is gone; a timeout or server error keeps the session |
 | `signOut()` | Clear the local session |
 | `verify(token)` | Verify the RS256 signature against the published JWKS, then issuer, expiry and app (`aud`) (returns claims) |
 | `register(email, password)` | Create an end-user account (does not consume a seat) |
