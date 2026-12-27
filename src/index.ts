@@ -16,6 +16,13 @@ export interface OrkestiaAuthConfig {
   loginUrl?: string
   /** Identity API origin (token + jwks). Default: https://workflow-api.orkestia.dev */
   identityApi?: string
+  /** Expected `iss` claim. Default: https://login.orkestia.dev */
+  issuer?: string
+  /**
+   * Other apps whose tokens are also accepted, for a backend that serves several
+   * apps. Default: none, only tokens issued for `clientKey`.
+   */
+  additionalClientKeys?: string[]
   /** Where login returns. Default: location.origin + '/'. Must be registered for the client. */
   redirectUri?: string
   /** Where to stash the verifier/state + session. Default: sessionStorage. */
@@ -284,6 +291,7 @@ export function buildAppSetOrgOwnedInput(args: AppSetOrgOwnedArgs): Record<strin
 
 const DEFAULT_LOGIN = 'https://login.orkestia.dev'
 const DEFAULT_API = 'https://workflow-api.orkestia.dev'
+const DEFAULT_ISSUER = 'https://login.orkestia.dev'
 const K_VERIFIER = 'orkestia.pkce.verifier'
 const K_STATE = 'orkestia.pkce.state'
 const K_SESSION = 'orkestia.session'
@@ -322,6 +330,8 @@ function decodeJwt(token: string): OrkestiaClaims | null {
 export function createOrkestiaAuth(config: OrkestiaAuthConfig) {
   const loginUrl = (config.loginUrl ?? DEFAULT_LOGIN).replace(/\/$/, '')
   const api = (config.identityApi ?? DEFAULT_API).replace(/\/$/, '')
+  const issuer = config.issuer ?? DEFAULT_ISSUER
+  const clientKeys = [config.clientKey, ...(config.additionalClientKeys ?? [])]
   const store = config.storage ?? sessionStorage
   const redirectUri = config.redirectUri ?? (typeof location !== 'undefined' ? location.origin + '/' : '')
   const silentRedirectUri = config.silentRedirectUri ?? redirectUri
@@ -376,8 +386,18 @@ export function createOrkestiaAuth(config: OrkestiaAuthConfig) {
     return setSession(data.token)
   }
 
+  /** Decode a token's claims and check that it carries this issuer, this app and an expiry. */
+  function readClaims(token: string): OrkestiaClaims {
+    const claims = decodeJwt(token)
+    if (!claims) throw new Error('malformed token')
+    if (claims.iss !== issuer) throw new Error('unexpected token issuer')
+    if (typeof claims.aud !== 'string' || !clientKeys.includes(claims.aud)) throw new Error('unexpected token audience')
+    if (typeof claims.exp !== 'number') throw new Error('token has no expiry')
+    return claims
+  }
+
   function setSession(token: string): OrkestiaSession {
-    const claims = decodeJwt(token) ?? {}
+    const claims = readClaims(token)
     const session: OrkestiaSession = { token, claims, email: claims.email, endUserUuid: claims.end_user_uuid }
     store.setItem(K_SESSION, JSON.stringify(session))
     scheduleRenew(claims)
@@ -486,7 +506,11 @@ export function createOrkestiaAuth(config: OrkestiaAuthConfig) {
     }
     // Fresh token → fresh session (re-decodes claims so a changed role/capability
     // snapshot from whoami-on-renewal takes effect) and re-arms the next renewal.
-    return setSession(data.token)
+    try {
+      return setSession(data.token)
+    } catch (err) {
+      throw failRenew(new OrkestiaLoginRequiredError('invalid_token', err instanceof Error ? err.message : undefined))
+    }
   }
 
   /** Common failure path: drop the session, stop the loop, signal the app, surface the error. */
@@ -561,14 +585,17 @@ export function createOrkestiaAuth(config: OrkestiaAuthConfig) {
   }
 
   /**
-   * Verify a token's RS256 signature locally against the published JWKS. Returns
-   * the claims on success, throws otherwise. Use server-side or for hardened clients.
+   * Verify a token's RS256 signature locally against the published JWKS (loaded on
+   * every call), then its issuer, app (`aud`) and expiry. Returns the claims on
+   * success, throws otherwise. Use server-side or for hardened clients.
    */
   async function verify(token: string): Promise<OrkestiaClaims> {
     const [h, p, sig] = token.split('.')
     const header = JSON.parse(new TextDecoder().decode(fromB64url(h))) as { kid?: string; alg?: string }
+    if (header.alg !== 'RS256') throw new Error('unsupported token algorithm')
+    if (!header.kid) throw new Error('token has no key id')
     const jwks = (await (await fetch(`${api}/api/auth/end-user/jwks`)).json()) as { keys: JsonWebKey[] }
-    const jwk = jwks.keys.find((k) => (k as { kid?: string }).kid === header.kid) ?? jwks.keys[0]
+    const jwk = jwks.keys.find((k) => (k as { kid?: string }).kid === header.kid)
     if (!jwk) throw new Error('no matching JWKS key')
     const key = await crypto.subtle.importKey('jwk', jwk, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify'])
     const ok = await crypto.subtle.verify(
@@ -578,9 +605,8 @@ export function createOrkestiaAuth(config: OrkestiaAuthConfig) {
       new TextEncoder().encode(`${h}.${p}`),
     )
     if (!ok) throw new Error('invalid token signature')
-    const claims = decodeJwt(token)
-    if (!claims) throw new Error('malformed token')
-    if (claims.exp && claims.exp * 1000 < Date.now()) throw new Error('token expired')
+    const claims = readClaims(token)
+    if ((claims.exp ?? 0) * 1000 < Date.now()) throw new Error('token expired')
     return claims
   }
 
