@@ -43,8 +43,10 @@ Boot the SDK on every page (including `/`). If the account portal opens your app
 | `getSession()` | Current stored session (claims decoded; expiry checked) |
 | `renew()` | Silently refresh the access token (hidden `prompt=none`); throws `OrkestiaLoginRequiredError` if the session is gone |
 | `signOut()` | Clear the local session |
-| `verify(token)` | Verify the RS256 signature against the published JWKS (returns claims) |
+| `verify(token)` | Verify the RS256 signature against the published JWKS, then issuer, expiry and app (`aud`) (returns claims) |
 | `register(email, password)` | Create an end-user account (does not consume a seat) |
+
+Tokens must be issued for your client key. A backend that serves several apps lists the others in `additionalClientKeys`.
 
 Identity workspace helpers (pure, no network): `IDENTITY_WORKFLOW_TYPES` names the
 `identity.end-user.*` / `identity.app-organization.*` workflows an app starts for
@@ -60,6 +62,8 @@ createOrkestiaAuth({
   clientKey: 'orkestia_…',                       // required
   loginUrl: 'https://login.orkestia.dev',        // default
   identityApi: 'https://workflow-api.orkestia.dev', // default
+  issuer: 'https://login.orkestia.dev',          // default; the `iss` tokens must carry
+  additionalClientKeys: [],                      // other apps whose tokens are accepted (default: none)
   redirectUri: location.origin + '/',            // default; must be registered
   storage: sessionStorage,                       // default
   silentRedirectUri: location.origin + '/',      // default: redirectUri; must be registered

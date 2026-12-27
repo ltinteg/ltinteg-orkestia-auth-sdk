@@ -36,7 +36,7 @@ function encodeJwtPart(value) {
 }
 
 function makeToken(claims) {
-  return `${encodeJwtPart({ alg: "none", typ: "JWT" })}.${encodeJwtPart(claims)}.sig`;
+  return `${encodeJwtPart({ alg: "none", typ: "JWT" })}.${encodeJwtPart({ iss: "https://login.orkestia.dev", aud: "orkestia_client", ...claims })}.sig`;
 }
 
 // Fake DOM for the hidden prompt=none renewal iframe. Setting `.src` simulates
@@ -361,4 +361,27 @@ test("renew times out into a requires-login signal when the iframe never returns
     assert.equal(err.reason, "timeout");
     return true;
   });
+});
+
+test("a token without the expected claims never becomes a session", async (t) => {
+  const exp = Math.floor(Date.now() / 1000) + 3600;
+  for (const claims of [{ exp, aud: "orkestia_other" }, { exp, iss: "https://other.example" }, {}]) {
+    t.mock.restoreAll();
+    t.mock.method(globalThis, "fetch", async () => Response.json({ token: makeToken(claims) }));
+    const storage = createStorage({ [K_VERIFIER]: "verifier-1", [K_STATE]: "state-1" });
+    const required = [];
+    installIframeDom({ mode: "success" });
+    installBrowserGlobals({ search: "?code=code-1&state=state-1" });
+    const auth = createOrkestiaAuth({
+      clientKey: "orkestia_client",
+      redirectUri: "https://app.example/callback",
+      autoRenew: false,
+      storage,
+      onRequiresLogin: (err) => required.push(err.reason),
+    });
+    await assert.rejects(auth.handleCallback());
+    await assert.rejects(auth.renew(), OrkestiaLoginRequiredError);
+    assert.deepEqual(required, ["invalid_token"]);
+    assert.equal(storage.getItem(K_SESSION), null);
+  }
 });
